@@ -579,4 +579,38 @@ class ScheduledEventGeneratorTest extends TestCase
 
         $this->assertDatabaseHas('attendances', ['event_id' => $jekaniEvent->id, 'generus_id' => $g2->id, 'status' => 'alpa']);
     }
+
+    public function test_auto_close_and_auto_alpa_queries_do_not_compare_time_column_to_empty_string_in_sql_and_skip_blank_end_time_in_php(): void
+    {
+        $blankEndEvent = Event::create([
+            'name' => 'Acara Tanpa Jam Selesai Valid',
+            'event_date' => '2026-11-10',
+            'start_time' => '18:00:00',
+            'end_time' => '   ',
+            'target_kategori' => json_encode(['1 SMP']),
+            'kelompok' => 'Jekani',
+            'is_closed' => false,
+        ]);
+
+        \Illuminate\Support\Facades\DB::enableQueryLog();
+        try {
+            $result = app(ScheduledEventGenerator::class)->run(Carbon::parse('2026-11-10 23:00:00', 'Asia/Jakarta'));
+            $queries = \Illuminate\Support\Facades\DB::getQueryLog();
+        } finally {
+            \Illuminate\Support\Facades\DB::disableQueryLog();
+        }
+
+        foreach ($queries as $entry) {
+            $sql = strtolower($entry['query'] ?? '');
+            if (str_contains($sql, 'end_time')) {
+                $this->assertStringNotContainsString('!=', $sql, 'SQL query tidak boleh membandingkan kolom TIME end_time dengan string kosong karena MySQL 8 mengembalikan 0 baris.');
+                $this->assertStringNotContainsString('<>', $sql, 'SQL query tidak boleh membandingkan kolom TIME end_time dengan string kosong karena MySQL 8 mengembalikan 0 baris.');
+            }
+        }
+
+        $this->assertSame(0, $result['closed']);
+        $this->assertSame(0, $result['alpa_marked']);
+        $this->assertFalse((bool) $blankEndEvent->fresh()->is_closed);
+        $this->assertNull($blankEndEvent->fresh()->auto_alpa_at);
+    }
 }

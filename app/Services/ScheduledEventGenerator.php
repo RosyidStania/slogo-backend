@@ -148,12 +148,15 @@ class ScheduledEventGenerator
             ->where('is_closed', false)
             ->whereNull('auto_closed_at')
             ->whereNotNull('end_time')
-            ->where('end_time', '!=', '')
             ->get();
 
         $closedCount = 0;
 
         foreach ($openEvents as $event) {
+            if (trim((string) $event->end_time) === '') {
+                continue;
+            }
+
             if ($nowWib->greaterThanOrEqualTo($this->resolveEventCloseAt($event))) {
                 $event->is_closed = true;
                 $event->auto_closed_at = Carbon::now();
@@ -194,12 +197,15 @@ class ScheduledEventGenerator
         $pendingEvents = Event::with(['groupSchedule', 'eventType'])
             ->whereNull('auto_alpa_at')
             ->whereNotNull('end_time')
-            ->where('end_time', '!=', '')
             ->get();
 
         $alpaMarkedCount = 0;
 
         foreach ($pendingEvents as $event) {
+            if (trim((string) $event->end_time) === '') {
+                continue;
+            }
+
             if ($nowWib->greaterThanOrEqualTo($this->resolveEventCloseAt($event))) {
                 $alpaMarkedCount += $this->markRemainingTargetsAlpa($event);
             }
