@@ -363,6 +363,7 @@ class CategoryStatisticsEndpointTest extends TestCase
             $response->assertStatus(200)
                 ->assertJsonPath('success', true)
                 ->assertJsonPath('kelompok', 'slogo')
+                ->assertJsonPath('kelompok_options', ['slogo'])
                 ->assertJsonCount(2, 'categories');
 
             $categories = collect($response->json('categories'));
@@ -413,5 +414,62 @@ class CategoryStatisticsEndpointTest extends TestCase
                 'success' => false,
                 'message' => 'Bulan mulai tidak boleh lebih besar dari bulan akhir.',
             ]);
+    }
+
+    public function test_mt_group_attendance_matches_pengurus_types_and_case_insensitive_kelompok(): void
+    {
+        $operator = $this->createUser('absen_kelompok', 'slogo');
+
+        $pengurusType = \App\Models\PengurusType::create([
+            'name' => 'Pengurus Keputrian',
+            'code' => 'pengurus_keputrian',
+        ]);
+
+        $eventType = EventType::create([
+            'name' => 'Musyawarah Keputrian',
+            'code' => 'MUSY_KEPUTRIAN',
+            'start_time' => '19:30:00',
+            'target_kategori' => ['Pengurus Keputrian'],
+            'is_group_attendance' => false,
+        ]);
+
+        $generusTarget = Generus::create([
+            'nama_lengkap' => 'Siti Keputrian',
+            'jenis_kelamin' => 'P',
+            'kelompok' => 'Slogo',
+            'status' => 'aktif',
+            'jenjang' => '1 SMA/SMK',
+        ]);
+        $generusTarget->pengurusTypes()->attach($pengurusType->id);
+
+        Generus::create([
+            'nama_lengkap' => 'Rina Non Pengurus',
+            'jenis_kelamin' => 'P',
+            'kelompok' => 'Slogo',
+            'status' => 'aktif',
+            'jenjang' => '1 SMA/SMK',
+        ]);
+
+        $event = Event::create([
+            'name' => 'Musyawarah Keputrian Feb',
+            'event_date' => '2026-02-14',
+            'start_time' => '19:30:00',
+            'target_kategori' => json_encode(['Pengurus Keputrian']),
+            'event_type_id' => $eventType->id,
+        ]);
+        Attendance::create([
+            'event_id' => $event->id,
+            'generus_id' => $generusTarget->id,
+            'status' => 'hadir',
+            'is_late' => false,
+        ]);
+
+        Sanctum::actingAs($operator);
+
+        $res = $this->getJson('/api/mt/group-attendance?year=2026&event_type_id=' . $eventType->id);
+        $res->assertStatus(200)
+            ->assertJsonPath('success', true)
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.nama_lengkap', 'Siti Keputrian');
     }
 }

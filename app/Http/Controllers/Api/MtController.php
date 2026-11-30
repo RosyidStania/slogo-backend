@@ -297,17 +297,40 @@ class MtController extends Controller
             ->orderBy('nama_lengkap');
 
         if (!empty($targetKategori)) {
-            $generusQuery->where(function ($query) use ($targetKategori) {
+            $targetLower = array_values(array_filter(
+                array_map(fn ($t) => mb_strtolower(trim((string) $t), 'UTF-8'), $targetKategori),
+                fn ($t) => $t !== ''
+            ));
+
+            $generusQuery->where(function ($query) use ($targetKategori, $targetLower) {
                 $query->whereIn('jenjang', $targetKategori);
-                
-                if (in_array('PENGURUS', $targetKategori) || in_array('PENGURUS USMAN', $targetKategori)) {
+
+                if (in_array('pengurus', $targetLower, true) || in_array('pengurus usman', $targetLower, true)) {
                     $query->orWhere('is_pengurus', true);
                 }
-                if (in_array('PENGURUS MUDA MUDI', $targetKategori)) {
+                if (in_array('pengurus muda mudi', $targetLower, true)) {
                     $query->orWhere('is_pengurus_muda_mudi', true);
                 }
-                if (in_array('KETUA/WAKIL KELOMPOK', $targetKategori)) {
+                if (in_array('ketua/wakil kelompok', $targetLower, true)) {
                     $query->orWhere('is_ketua_wakil_kelompok', true);
+                }
+
+                if (!empty($targetLower)) {
+                    $query->orWhereHas('pengurusTypes', function ($ptQuery) use ($targetLower) {
+                        $ptQuery->where(function ($sub) use ($targetLower) {
+                            foreach ($targetLower as $tLow) {
+                                $sub->orWhereRaw('LOWER(TRIM(name)) = ?', [$tLow])
+                                    ->orWhereRaw('LOWER(TRIM(code)) = ?', [$tLow]);
+                                if ($tLow === 'pengurus' || $tLow === 'pengurus usman') {
+                                    $sub->orWhereRaw("LOWER(TRIM(code)) = 'pengurus_usman'");
+                                } elseif ($tLow === 'pengurus muda mudi') {
+                                    $sub->orWhereRaw("LOWER(TRIM(code)) = 'pengurus_muda_mudi'");
+                                } elseif ($tLow === 'ketua/wakil kelompok') {
+                                    $sub->orWhereRaw("LOWER(TRIM(code)) = 'ketua_wakil_kelompok'");
+                                }
+                            }
+                        });
+                    });
                 }
             });
         }
@@ -547,6 +570,8 @@ class MtController extends Controller
         return response()->json(array_merge([
             'success' => true,
             'kelompok' => $kelompok,
-        ], $data), 200);
+        ], $data, [
+            'kelompok_options' => [$kelompok],
+        ]), 200);
     }
 }
