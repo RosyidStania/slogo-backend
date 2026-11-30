@@ -42,6 +42,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('admin/pengurus-types', [PengurusTypeController::class, 'index']);
         Route::get('admin/generus', [\App\Http\Controllers\Api\GenerusController::class, 'index']);
         Route::get('admin/events/{id}/summary', [AttendanceController::class, 'summary']);
+        Route::post('admin/events/{id}/alpa-remaining', [AttendanceController::class, 'alpaRemaining']);
         Route::get('admin/attendance/export/{eventId}', [AttendanceController::class, 'exportCsv']);
         Route::post('admin/attendance', [AttendanceController::class, 'store']);
         Route::post('admin/attendance/bulk', [AttendanceController::class, 'bulkStore']);

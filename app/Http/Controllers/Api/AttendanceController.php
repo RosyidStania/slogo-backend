@@ -8,6 +8,7 @@ use App\Models\Event;
 use App\Models\Attendance;
 use App\Models\Generus;
 use App\Support\TargetKategoriFilter;
+use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Exception;
 
@@ -174,6 +175,121 @@ class AttendanceController extends Controller
             return response()->json(['success' => true], 200);
         } catch (\Illuminate\Database\QueryException $e) {
             return response()->json(['success' => false, 'message' => 'Beberapa data gagal disimpan. Periksa validitas referensi event/generus.'], 422);
+        } catch (Exception $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
+        }
+    }
+
+    // Tandai Alpa Sisa Peserta Target Secara Atomik
+    public function alpaRemaining(Request $request, $id)
+    {
+        try {
+            $event = Event::with('eventType:id,target_kategori')->find($id);
+            if (!$event) {
+                return response()->json(['success' => false, 'message' => 'Acara tidak ditemukan'], 404);
+            }
+
+            $user = $request->user();
+            if ($user && $user->role === 'absen_kelompok') {
+                $eventKelompok = trim((string) ($event->kelompok ?? ''));
+                $userKelompok = trim((string) ($user->kelompok ?? ''));
+                if ($eventKelompok === '' || $userKelompok === '' || strcasecmp($eventKelompok, $userKelompok) !== 0) {
+                    return response()->json(['success' => false, 'message' => 'Akses ditolak.'], 403);
+                }
+            }
+
+            if ($event->is_closed) {
+                return response()->json(['success' => false, 'message' => 'Acara ini sudah ditutup.'], 403);
+            }
+
+            $result = DB::transaction(function () use ($event): array {
+                $lockedEvent = Event::with('eventType:id,target_kategori')
+                    ->where('id', $event->id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (!$lockedEvent) {
+                    return ['status' => 404, 'message' => 'Acara tidak ditemukan'];
+                }
+
+                if ($lockedEvent->is_closed) {
+                    return ['status' => 403, 'message' => 'Acara ini sudah ditutup.'];
+                }
+
+                $existingIds = Attendance::where('event_id', $lockedEvent->id)
+                    ->pluck('generus_id')
+                    ->all();
+
+                $recordedLookup = array_flip(array_filter(
+                    $existingIds,
+                    static fn ($gid) => is_int($gid) || is_string($gid)
+                ));
+
+                $generusQuery = Generus::select([
+                    'id',
+                    'kelompok',
+                    'jenjang',
+                    'status',
+                    'is_pengurus',
+                    'is_pengurus_muda_mudi',
+                    'is_ketua_wakil_kelompok',
+                ])
+                    ->with('pengurusTypes:id,name,code')
+                    ->whereRaw("LOWER(status) IN ('aktif', 'pasif')");
+
+                $normalizedKelompok = mb_strtolower(trim((string) ($lockedEvent->kelompok ?? '')), 'UTF-8');
+                if ($normalizedKelompok !== '') {
+                    $generusQuery->whereRaw('LOWER(TRIM(kelompok)) = ?', [$normalizedKelompok]);
+                }
+
+                $candidates = $generusQuery->get()
+                    ->reject(static fn (Generus $generus) => isset($recordedLookup[$generus->id]))
+                    ->values();
+
+                $targets = TargetKategoriFilter::filter(
+                    $candidates,
+                    TargetKategoriFilter::resolveForEvent($lockedEvent)
+                );
+
+                if ($targets->isEmpty()) {
+                    return ['status' => 200, 'alpa_marked' => 0];
+                }
+
+                $nowTimestamp = Carbon::now();
+                $rows = $targets->map(static fn (Generus $generus): array => [
+                    'event_id' => $lockedEvent->id,
+                    'generus_id' => $generus->id,
+                    'status' => 'alpa',
+                    'time_arrived' => null,
+                    'is_late' => false,
+                    'created_at' => $nowTimestamp,
+                    'updated_at' => $nowTimestamp,
+                ])->all();
+
+                foreach (array_chunk($rows, 500) as $chunk) {
+                    Attendance::insert($chunk);
+                }
+
+                return ['status' => 200, 'alpa_marked' => count($rows)];
+            });
+
+            if ($result['status'] !== 200) {
+                return response()->json([
+                    'success' => false,
+                    'message' => $result['message'],
+                ], $result['status']);
+            }
+
+            $marked = $result['alpa_marked'];
+
+            return response()->json([
+                'success' => true,
+                'alpa_marked' => $marked,
+                'remaining_target_count' => 0,
+                'message' => $marked > 0
+                    ? "Berhasil menandai alpa untuk {$marked} peserta."
+                    : 'Semua peserta target sudah tercatat absensinya.',
+            ], 200);
         } catch (Exception $e) {
             return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
         }
