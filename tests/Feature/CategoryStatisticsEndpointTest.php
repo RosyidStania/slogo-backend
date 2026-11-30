@@ -46,14 +46,19 @@ class CategoryStatisticsEndpointTest extends TestCase
         }
     }
 
-    protected function createUser(string $role): User
+    protected function createUser(string $role, ?string $kelompok = null): User
     {
-        return User::create([
+        $dbRole = in_array($role, ['admin', 'user'], true) ? $role : 'user';
+        $user = User::create([
             'name' => ucfirst($role) . ' Testing',
             'username' => $role . '_test_' . uniqid(),
             'password' => Hash::make('password'),
-            'role' => $role,
+            'role' => $dbRole,
+            'kelompok' => $kelompok,
         ]);
+        $user->role = $role;
+
+        return $user;
     }
 
     public function test_unauthenticated_and_non_admin_are_rejected(): void
@@ -275,5 +280,138 @@ class CategoryStatisticsEndpointTest extends TestCase
         } finally {
             Carbon::setTestNow();
         }
+    }
+
+    public function test_operator_kelompok_and_mt_receive_locked_group_category_statistics(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-03-10 10:00:00', 'Asia/Jakarta'));
+
+        try {
+            $operator = $this->createUser('absen_kelompok', 'slogo'); // lowercase to verify case-insensitive matching
+
+            $desaType = EventType::create([
+                'name' => 'Pengajian Desa',
+                'code' => 'DESA',
+                'start_time' => '19:30:00',
+                'target_kategori' => ['USMAN'],
+                'is_group_attendance' => false,
+            ]);
+            $kelompokType = EventType::create([
+                'name' => 'Pengajian Kelompok',
+                'code' => 'KELOMPOK',
+                'start_time' => '19:30:00',
+                'target_kategori' => ['USMAN'],
+                'is_group_attendance' => true,
+            ]);
+
+            $gSlogo = Generus::create([
+                'nama_lengkap' => 'Ahmad Slogo',
+                'jenis_kelamin' => 'L',
+                'kelompok' => 'Slogo',
+                'status' => 'aktif',
+                'jenjang' => 'USMAN',
+            ]);
+            $gGabugan = Generus::create([
+                'nama_lengkap' => 'Budi Gabugan',
+                'jenis_kelamin' => 'L',
+                'kelompok' => 'Gabugan',
+                'status' => 'aktif',
+                'jenjang' => 'USMAN',
+            ]);
+
+            // Acara Desa: diikuti kedua kelompok, tapi untuk operator Slogo targetnya hanya 1 (Ahmad Slogo)
+            $eDesa = Event::create([
+                'name' => 'Pengajian Desa Jan',
+                'event_date' => '2026-01-15',
+                'start_time' => '19:30:00',
+                'target_kategori' => json_encode(['USMAN']),
+                'event_type_id' => $desaType->id,
+                'infaq' => 300000,
+            ]);
+            Attendance::create(['event_id' => $eDesa->id, 'generus_id' => $gSlogo->id, 'status' => 'hadir', 'is_late' => false]);
+            Attendance::create(['event_id' => $eDesa->id, 'generus_id' => $gGabugan->id, 'status' => 'hadir', 'is_late' => false]);
+
+            // Acara Pengajian Kelompok Slogo
+            $eKelSlogo = Event::create([
+                'name' => 'Pengajian Kelompok Slogo Feb',
+                'event_date' => '2026-02-10',
+                'start_time' => '19:30:00',
+                'target_kategori' => json_encode(['USMAN']),
+                'event_type_id' => $kelompokType->id,
+                'kelompok' => 'Slogo',
+                'infaq' => 85000,
+            ]);
+            Attendance::create(['event_id' => $eKelSlogo->id, 'generus_id' => $gSlogo->id, 'status' => 'hadir', 'is_late' => true]);
+
+            // Acara Pengajian Kelompok Gabugan (tidak boleh masuk ke hitungan operator Slogo)
+            $eKelGabugan = Event::create([
+                'name' => 'Pengajian Kelompok Gabugan Feb',
+                'event_date' => '2026-02-12',
+                'start_time' => '19:30:00',
+                'target_kategori' => json_encode(['USMAN']),
+                'event_type_id' => $kelompokType->id,
+                'kelompok' => 'Gabugan',
+                'infaq' => 90000,
+            ]);
+            Attendance::create(['event_id' => $eKelGabugan->id, 'generus_id' => $gGabugan->id, 'status' => 'hadir', 'is_late' => false]);
+
+            Sanctum::actingAs($operator);
+
+            // Meskipun client mengirim ?kelompok=Gabugan, backend wajib mengunci ke kelompok operator ('slogo')
+            $response = $this->getJson('/api/mt/category-statistics?start_month=2026-01&end_month=2026-02&kelompok=Gabugan');
+
+            $response->assertStatus(200)
+                ->assertJsonPath('success', true)
+                ->assertJsonPath('kelompok', 'slogo')
+                ->assertJsonCount(2, 'categories');
+
+            $categories = collect($response->json('categories'));
+            $desaStats = $categories->firstWhere('event_type_id', $desaType->id);
+            $kelStats = $categories->firstWhere('event_type_id', $kelompokType->id);
+
+            $this->assertEquals(1, $desaStats['summary']['total_events']);
+            $this->assertEquals(1, $desaStats['summary']['total_target']);
+            $this->assertEquals(1, $desaStats['summary']['total_hadir']);
+            $this->assertNull($desaStats['summary']['total_infaq']); // Infaq desa disembunyikan untuk level kelompok
+
+            $this->assertEquals(1, $kelStats['summary']['total_events']);
+            $this->assertEquals(1, $kelStats['summary']['total_target']);
+            $this->assertEquals(1, $kelStats['summary']['total_hadir']);
+            $this->assertEquals(1, $kelStats['summary']['total_terlambat']);
+            $this->assertEquals(85000, $kelStats['summary']['total_infaq']);
+            $this->assertCount(1, $kelStats['group_breakdown']);
+            $this->assertEquals('Slogo', $kelStats['group_breakdown'][0]['kelompok']);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_mt_category_statistics_rejects_user_without_valid_kelompok_or_wrong_role(): void
+    {
+        $operatorNoGroup = $this->createUser('absen_kelompok', '   ');
+
+        Sanctum::actingAs($operatorNoGroup);
+        $this->getJson('/api/mt/category-statistics')
+            ->assertStatus(403)
+            ->assertJsonPath('success', false);
+
+        $regularUser = $this->createUser('user', 'Slogo');
+        Sanctum::actingAs($regularUser);
+        $this->getJson('/api/mt/category-statistics')
+            ->assertStatus(403);
+    }
+
+    public function test_mt_category_statistics_validates_month_parameters(): void
+    {
+        $mtUser = $this->createUser('mt', 'Slogo');
+
+        Sanctum::actingAs($mtUser);
+
+        $this->getJson('/api/mt/category-statistics?start_month=2026-06&end_month=2026-01')
+            ->assertStatus(422)
+            ->assertExactJson([
+                'success' => false,
+                'message' => 'Bulan mulai tidak boleh lebih besar dari bulan akhir.',
+            ]);
     }
 }

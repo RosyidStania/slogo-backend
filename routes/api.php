@@ -114,5 +114,6 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::delete('/mt/group-members/{id}', [MtController::class, 'destroyMember']);
         Route::get('/mt/group-attendance', [MtController::class, 'groupAttendance']);
         Route::get('/mt/group-statistics', [MtController::class, 'groupStatistics']);
+        Route::get('/mt/category-statistics', [MtController::class, 'categoryStatistics']);
     });
 });

@@ -3,17 +3,26 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use App\Models\Generus;
 use App\Models\Event;
 use App\Models\Attendance;
 use App\Models\User;
+use App\Services\CategoryStatisticsService;
+use Carbon\Carbon;
 
 class MtController extends Controller
 {
-    private function getMtKelompok($user)
+    private function getMtKelompok($user): ?string
     {
-        return $user->kelompok ?: $user->generus?->kelompok;
+        $raw = $user?->kelompok ?: $user?->generus?->kelompok;
+        if ($raw === null) {
+            return null;
+        }
+        $trimmed = trim((string) $raw);
+
+        return $trimmed === '' ? null : $trimmed;
     }
 
     public function groupMembers(Request $request)
@@ -235,12 +244,15 @@ class MtController extends Controller
         }
 
         $typeIds = is_array($typeId) ? $typeId : explode(',', $typeId);
+        $kelompokLower = mb_strtolower($kelompok, 'UTF-8');
 
         $events = Event::select(['id', 'event_type_id', 'name', 'event_date', 'start_time', 'kelompok', 'is_closed'])
             ->whereIn('event_type_id', $typeIds)
             ->whereBetween('event_date', ["{$year}-01-01", "{$year}-12-31"])
-            ->where(function($q) use ($kelompok) {
-                $q->whereNull('kelompok')->orWhere('kelompok', $kelompok);
+            ->where(function($q) use ($kelompokLower) {
+                $q->whereNull('kelompok')
+                  ->orWhereRaw("TRIM(kelompok) = ''")
+                  ->orWhereRaw('LOWER(TRIM(kelompok)) = ?', [$kelompokLower]);
             })
             ->orderBy('event_date', 'asc')
             ->orderBy('start_time', 'asc')
@@ -262,7 +274,7 @@ class MtController extends Controller
                 'umur', 'jenis_kelamin', 'is_pengurus',
                 'is_pengurus_muda_mudi', 'is_ketua_wakil_kelompok'
             ])
-            ->where('kelompok', $kelompok)
+            ->whereRaw('LOWER(TRIM(kelompok)) = ?', [$kelompokLower])
             ->orderByRaw("CASE WHEN status = 'Aktif' THEN 1 ELSE 2 END")
             ->orderByRaw("CASE 
                 WHEN jenjang = 'MT' THEN 0
@@ -488,5 +500,53 @@ class MtController extends Controller
             'jenjangDistribution' => $jenjangDistribution,
             'perTypeStats' => $perTypeStats
         ]);
+    }
+
+    public function categoryStatistics(Request $request, CategoryStatisticsService $service): JsonResponse
+    {
+        $kelompok = $this->getMtKelompok($request->user());
+        if (!$kelompok) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Anda tidak memiliki kelompok yang valid.',
+            ], 403);
+        }
+
+        $validated = $request->validate([
+            'start_month' => ['nullable', 'regex:/^\d{4}-(0[1-9]|1[0-2])$/'],
+            'end_month' => ['nullable', 'regex:/^\d{4}-(0[1-9]|1[0-2])$/'],
+            'scope' => ['nullable', 'in:all,desa,kelompok'],
+        ]);
+
+        $nowWib = Carbon::now(CategoryStatisticsService::TIMEZONE);
+        $scope = $validated['scope'] ?? 'all';
+        $startMonth = $validated['start_month'] ?? null;
+        $endMonth = $validated['end_month'] ?? null;
+
+        if ($startMonth === null || $endMonth === null) {
+            $resolvedPeriod = $service->resolvePeriod(
+                $startMonth,
+                $endMonth,
+                $kelompok,
+                $nowWib->toDateString(),
+                $scope
+            );
+            $startMonth = $resolvedPeriod['start_month'];
+            $endMonth = $resolvedPeriod['end_month'];
+        }
+
+        if ($startMonth > $endMonth) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Bulan mulai tidak boleh lebih besar dari bulan akhir.',
+            ], 422);
+        }
+
+        $data = $service->buildStatistics($startMonth, $endMonth, $scope, $kelompok, $nowWib);
+
+        return response()->json(array_merge([
+            'success' => true,
+            'kelompok' => $kelompok,
+        ], $data), 200);
     }
 }
