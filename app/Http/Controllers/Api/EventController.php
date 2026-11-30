@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Models\Attendance;
 use App\Models\Event;
 use App\Models\Generus;
 use App\Services\ScheduledEventGenerator;
@@ -25,14 +26,18 @@ class EventController extends Controller
 
         $user = $request->user();
         
-        $query = Event::withCount('attendances')->orderBy('event_date', 'desc')->orderBy('start_time', 'desc');
+        $query = Event::with('eventType:id,target_kategori')
+            ->withCount('attendances')
+            ->orderBy('event_date', 'desc')
+            ->orderBy('start_time', 'desc');
         
         // Jika user adalah MT, hanya tampilkan acara milik kelompoknya yang event_type-nya dicentang "Absensi Perkelompok"
         if ($user && $user->role === 'absen_kelompok') {
-            if (empty($user->kelompok)) {
+            $userKelompok = mb_strtolower(trim((string) ($user->kelompok ?? '')), 'UTF-8');
+            if ($userKelompok === '') {
                 return response()->json(['success' => true, 'data' => []], 200);
             }
-            $query->whereRaw('LOWER(kelompok) = ?', [strtolower($user->kelompok)])
+            $query->whereRaw('LOWER(TRIM(kelompok)) = ?', [$userKelompok])
                   ->where(function ($q) {
                       $q->whereNotNull('group_schedule_id')
                         ->orWhereHas('eventType', function ($et) {
@@ -53,24 +58,41 @@ class EventController extends Controller
                 'is_ketua_wakil_kelompok',
             ])
             ->with('pengurusTypes:id,name,code')
-            ->whereIn('status', ['aktif', 'pasif']);
+            ->whereRaw("LOWER(status) IN ('aktif', 'pasif')");
 
         if ($user && $user->role === 'absen_kelompok') {
-            $generusQuery->whereRaw('LOWER(kelompok) = ?', [strtolower($user->kelompok)]);
+            $generusQuery->whereRaw('LOWER(TRIM(kelompok)) = ?', [mb_strtolower(trim((string) $user->kelompok), 'UTF-8')]);
         }
 
         $allGenerus = $generusQuery->get();
-        $generusByKelompok = $allGenerus->groupBy(fn($g) => strtolower($g->kelompok ?? ''));
+        $generusByKelompok = $allGenerus->groupBy(fn($g) => mb_strtolower(trim((string) ($g->kelompok ?? '')), 'UTF-8'));
+
+        $recordedLookup = [];
+        $eventIds = $events->pluck('id')->all();
+        if (!empty($eventIds)) {
+            $attendancePairs = Attendance::whereIn('event_id', $eventIds)
+                ->get(['event_id', 'generus_id']);
+
+            foreach ($attendancePairs as $pair) {
+                $recordedLookup[$pair->event_id][$pair->generus_id] = true;
+            }
+        }
 
         foreach ($events as $event) {
-            $targetKategori = json_decode($event->target_kategori, true) ?: [];
+            $targetKategori = TargetKategoriFilter::resolveForEvent($event);
+            $normalizedKelompok = mb_strtolower(trim((string) ($event->kelompok ?? '')), 'UTF-8');
 
-            $filteredGenerus = !empty($event->kelompok)
-                ? ($generusByKelompok->get(strtolower($event->kelompok)) ?? collect())
+            $filteredGenerus = $normalizedKelompok !== ''
+                ? ($generusByKelompok->get($normalizedKelompok) ?? collect())
                 : $allGenerus;
 
-            $targetCount = TargetKategoriFilter::filter($filteredGenerus, $targetKategori)->count();
+            $targetGenerus = TargetKategoriFilter::filter($filteredGenerus, $targetKategori);
+            $targetCount = $targetGenerus->count();
+            $eventRecorded = $recordedLookup[$event->id] ?? [];
+            $remainingTargetCount = $targetGenerus->reject(fn($g) => isset($eventRecorded[$g->id]))->count();
+
             $event->target_count = $targetCount;
+            $event->remaining_target_count = $remainingTargetCount;
             $event->is_closed = (bool) $event->is_closed;
             $event->is_completed = $event->is_closed || (!$event->allow_other_participants && $targetCount > 0 && $event->attendances_count >= $targetCount);
         }
@@ -80,17 +102,17 @@ class EventController extends Controller
 
     public function show(Request $request, $id)
     {
-        $event = Event::withCount('attendances')->find($id);
+        $event = Event::with('eventType:id,target_kategori')->withCount('attendances')->find($id);
         if (!$event) {
             return response()->json(['success' => false, 'message' => 'Acara tidak ditemukan'], 404);
         }
 
         $user = $request->user();
-        if ($user && $user->role === 'absen_kelompok' && strcasecmp($event->kelompok ?? '', $user->kelompok ?? '') !== 0) {
+        if ($user && $user->role === 'absen_kelompok' && strcasecmp(trim((string) ($event->kelompok ?? '')), trim((string) ($user->kelompok ?? ''))) !== 0) {
             return response()->json(['success' => false, 'message' => 'Akses ditolak.'], 403);
         }
 
-        $targetKategori = json_decode($event->target_kategori, true) ?: [];
+        $targetKategori = TargetKategoriFilter::resolveForEvent($event);
         $generusQuery = Generus::select([
                 'id',
                 'kelompok',
@@ -101,14 +123,22 @@ class EventController extends Controller
                 'is_ketua_wakil_kelompok',
             ])
             ->with('pengurusTypes:id,name,code')
-            ->whereIn('status', ['aktif', 'pasif']);
+            ->whereRaw("LOWER(status) IN ('aktif', 'pasif')");
 
-        if (!empty($event->kelompok)) {
-            $generusQuery->whereRaw('LOWER(kelompok) = ?', [strtolower($event->kelompok)]);
+        $normalizedKelompok = mb_strtolower(trim((string) ($event->kelompok ?? '')), 'UTF-8');
+        if ($normalizedKelompok !== '') {
+            $generusQuery->whereRaw('LOWER(TRIM(kelompok)) = ?', [$normalizedKelompok]);
         }
 
-        $targetCount = TargetKategoriFilter::filter($generusQuery->get(), $targetKategori)->count();
+        $targetGenerus = TargetKategoriFilter::filter($generusQuery->get(), $targetKategori);
+        $targetCount = $targetGenerus->count();
+        $recordedIds = array_flip(
+            Attendance::where('event_id', $event->id)->pluck('generus_id')->all()
+        );
+        $remainingTargetCount = $targetGenerus->reject(fn($g) => isset($recordedIds[$g->id]))->count();
+
         $event->target_count = $targetCount;
+        $event->remaining_target_count = $remainingTargetCount;
         $event->is_closed = (bool) $event->is_closed;
         $event->is_completed = $event->is_closed || (!$event->allow_other_participants && $targetCount > 0 && $event->attendances_count >= $targetCount);
 
