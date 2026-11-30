@@ -421,4 +421,21 @@ class QuickAlpaRemainingTest extends TestCase
         Sanctum::actingAs($admin);
         $this->postJson('/api/admin/events/999999/alpa-remaining')->assertStatus(404);
     }
+
+    public function test_events_show_rejects_absen_kelompok_with_empty_kelompok_on_umum_event(): void
+    {
+        $eventUmum = Event::create([
+            'name' => 'Pengajian Umum',
+            'event_date' => '2026-11-30',
+            'start_time' => '19:30:00',
+            'target_kategori' => json_encode(['1 SMP']),
+            'kelompok' => null,
+            'is_closed' => false,
+        ]);
+
+        $absenKelompokNoGroup = $this->createUser('absen_kelompok', null);
+        Sanctum::actingAs($absenKelompokNoGroup);
+
+        $this->getJson("/api/admin/events/{$eventUmum->id}")->assertStatus(403);
+    }
 }

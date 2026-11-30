@@ -108,8 +108,12 @@ class EventController extends Controller
         }
 
         $user = $request->user();
-        if ($user && $user->role === 'absen_kelompok' && strcasecmp(trim((string) ($event->kelompok ?? '')), trim((string) ($user->kelompok ?? ''))) !== 0) {
-            return response()->json(['success' => false, 'message' => 'Akses ditolak.'], 403);
+        if ($user && $user->role === 'absen_kelompok') {
+            $eventKelompok = trim((string) ($event->kelompok ?? ''));
+            $userKelompok = trim((string) ($user->kelompok ?? ''));
+            if ($eventKelompok === '' || $userKelompok === '' || strcasecmp($eventKelompok, $userKelompok) !== 0) {
+                return response()->json(['success' => false, 'message' => 'Akses ditolak.'], 403);
+            }
         }
 
         $targetKategori = TargetKategoriFilter::resolveForEvent($event);
