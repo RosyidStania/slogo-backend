@@ -393,135 +393,388 @@ class MtController extends Controller
             return response()->json(['success' => false, 'message' => 'Anda tidak memiliki kelompok yang valid.'], 403);
         }
 
-        $year = $request->query('year', date('Y'));
-        
+        $year = (int) $request->query('year', date('Y'));
+        $kelompokLower = mb_strtolower($kelompok, 'UTF-8');
+
+        $yearExpr = \Illuminate\Support\Facades\DB::connection()->getDriverName() === 'sqlite'
+            ? "CAST(strftime('%Y', event_date) AS INTEGER) as year"
+            : 'YEAR(event_date) as year';
+
+        $years = Event::selectRaw($yearExpr)
+            ->whereNotNull('event_date')
+            ->where(function ($q) use ($kelompokLower) {
+                $q->whereNull('kelompok')
+                  ->orWhereRaw("TRIM(kelompok) = ''")
+                  ->orWhereRaw('LOWER(TRIM(kelompok)) = ?', [$kelompokLower]);
+            })
+            ->distinct()
+            ->orderBy('year', 'desc')
+            ->pluck('year')
+            ->map(fn ($y) => (int) $y)
+            ->filter(fn ($y) => $y > 0)
+            ->values()
+            ->all();
+
+        $currentYear = (int) date('Y');
+        if (!in_array($currentYear, $years, true)) {
+            array_unshift($years, $currentYear);
+        }
+        if (!in_array($year, $years, true)) {
+            $years[] = $year;
+        }
+        rsort($years, SORT_NUMERIC);
+        $availableYears = array_values(array_unique($years));
+
         $generus = Generus::select([
-                'id', 'nama_lengkap', 'jenjang', 'status',
+                'id', 'nama_lengkap', 'jenis_kelamin', 'jenjang', 'status',
                 'is_pengurus', 'is_pengurus_muda_mudi', 'is_ketua_wakil_kelompok'
             ])
-            ->where('kelompok', $kelompok)
+            ->whereRaw('LOWER(TRIM(kelompok)) = ?', [$kelompokLower])
             ->get();
         $generusIds = $generus->pluck('id')->all();
-        
+        $generusStatusMap = [];
+
         $totalAnggota = $generus->count();
-        $anggotaAktif = $generus->where('status', 'aktif')->count();
-        
-        $eventsThisYear = Event::select(['id', 'event_type_id'])
+        $anggotaAktif = 0;
+        $anggotaPasif = 0;
+        $anggotaNonaktif = 0;
+        $putraTotal = 0;
+        $putriTotal = 0;
+        $putraAktif = 0;
+        $putriAktif = 0;
+
+        foreach ($generus as $g) {
+            $statusLower = mb_strtolower(trim((string) $g->status), 'UTF-8');
+            $generusStatusMap[$g->id] = $statusLower;
+            $genderUpper = strtoupper(trim((string) $g->jenis_kelamin));
+            $isActive = $statusLower === 'aktif';
+
+            if ($isActive) {
+                $anggotaAktif++;
+            } elseif ($statusLower === 'pasif') {
+                $anggotaPasif++;
+            } else {
+                $anggotaNonaktif++;
+            }
+
+            if ($genderUpper === 'L') {
+                $putraTotal++;
+                if ($isActive) {
+                    $putraAktif++;
+                }
+            } elseif ($genderUpper === 'P') {
+                $putriTotal++;
+                if ($isActive) {
+                    $putriAktif++;
+                }
+            }
+        }
+
+        $eventsThisYear = Event::select(['id', 'event_type_id', 'kelompok', 'event_date'])
             ->whereBetween('event_date', ["{$year}-01-01", "{$year}-12-31"])
-            ->where(function($q) use ($kelompok) {
-                $q->whereNull('kelompok')->orWhere('kelompok', $kelompok);
+            ->where(function ($q) use ($kelompokLower) {
+                $q->whereNull('kelompok')
+                  ->orWhereRaw("TRIM(kelompok) = ''")
+                  ->orWhereRaw('LOWER(TRIM(kelompok)) = ?', [$kelompokLower]);
             })->get();
+
         $totalAcara = $eventsThisYear->count();
+        $acaraKelompok = 0;
+        $acaraDesa = 0;
+        foreach ($eventsThisYear as $ev) {
+            $evKel = trim((string) ($ev->kelompok ?? ''));
+            if ($evKel !== '' && mb_strtolower($evKel, 'UTF-8') === $kelompokLower) {
+                $acaraKelompok++;
+            } else {
+                $acaraDesa++;
+            }
+        }
+
         $eventIdsThisYear = $eventsThisYear->pluck('id')->all();
-        
+        $eventTypeByEventId = [];
+        foreach ($eventsThisYear as $ev) {
+            if ($ev->event_type_id) {
+                $eventTypeByEventId[$ev->id] = (int) $ev->event_type_id;
+            }
+        }
+
         $attendances = (!empty($generusIds) && !empty($eventIdsThisYear))
-            ? Attendance::select(['id', 'event_id', 'generus_id', 'status'])
+            ? Attendance::select(['id', 'event_id', 'generus_id', 'status', 'is_late'])
                 ->whereIn('generus_id', $generusIds)
                 ->whereIn('event_id', $eventIdsThisYear)
                 ->get()
             : collect();
-            
+
         $totalKehadiran = 0;
-        $totalAbsen = 0;
+        $totalIzin = 0;
+        $totalAlpa = 0;
+        $totalTerlambat = 0;
         $attByGenerus = [];
         $attByEvent = [];
         foreach ($attendances as $att) {
-            if ($att->status === 'hadir') {
+            $st = strtolower((string) $att->status);
+            $gStatus = $generusStatusMap[$att->generus_id] ?? 'aktif';
+
+            // Hanya hitung alpa/izin bagi anggota aktif (atau anggota pasif/nonaktif yang benar-benar hadir)
+            if ($gStatus !== 'aktif' && $st !== 'hadir') {
+                continue;
+            }
+
+            if ($st === 'hadir') {
                 $totalKehadiran++;
-            } elseif (in_array($att->status, ['alpa', 'izin', 'sakit'], true)) {
-                $totalAbsen++;
+                if ($att->is_late) {
+                    $totalTerlambat++;
+                }
+            } elseif ($st === 'alpa') {
+                $totalAlpa++;
+            } elseif (in_array($st, ['izin', 'sakit'], true)) {
+                $totalIzin++;
             }
             $attByGenerus[$att->generus_id][] = $att;
             $attByEvent[$att->event_id][] = $att;
         }
+        $totalAbsen = $totalIzin + $totalAlpa;
         $totalAtt = $totalKehadiran + $totalAbsen;
-        $rataKehadiran = $totalAtt > 0 ? round(($totalKehadiran / $totalAtt) * 100) : 0;
-        
+        $rataKehadiran = $totalAtt > 0 ? (int) round(($totalKehadiran / $totalAtt) * 100) : 0;
+
+        $jenjangOrder = [
+            'MT' => 1,
+            'USMAN' => 2,
+            '3 SMA/SMK' => 3,
+            '2 SMA/SMK' => 4,
+            '1 SMA/SMK' => 5,
+            '3 SMP' => 6,
+            '2 SMP' => 7,
+            '1 SMP' => 8,
+            '6 SD' => 9,
+            '5 SD' => 10,
+            '4 SD' => 11,
+            '3 SD' => 12,
+            '2 SD' => 13,
+            '1 SD' => 14,
+            'TK' => 15,
+            'PAUD' => 16,
+        ];
+
+        $resolveTier = static function (string $jenjang): string {
+            $upper = strtoupper(trim($jenjang));
+            if ($upper === 'MT' || $upper === 'USMAN') {
+                return 'Usman & MT';
+            }
+            if (str_contains($upper, 'SMA') || str_contains($upper, 'SMK')) {
+                return 'SMA / SMK';
+            }
+            if (str_contains($upper, 'SMP')) {
+                return 'SMP';
+            }
+            if (str_contains($upper, 'SD') || $upper === 'TK' || $upper === 'PAUD') {
+                return 'Caberawit (PAUD–SD)';
+            }
+            return 'Lainnya';
+        };
+
         $jenjangCounts = [];
+        $jenjangActiveCounts = [];
         foreach ($generus as $g) {
-            $j = $g->jenjang ?: 'Tanpa Jenjang';
+            $j = trim((string) ($g->jenjang ?: 'Tanpa Jenjang'));
             $jenjangCounts[$j] = ($jenjangCounts[$j] ?? 0) + 1;
+            if (mb_strtolower(trim((string) $g->status), 'UTF-8') === 'aktif') {
+                $jenjangActiveCounts[$j] = ($jenjangActiveCounts[$j] ?? 0) + 1;
+            }
         }
+
         $jenjangDistribution = [];
         foreach ($jenjangCounts as $name => $value) {
-            $jenjangDistribution[] = ['name' => $name, 'value' => $value];
+            $jenjangDistribution[] = [
+                'name' => $name,
+                'value' => $value,
+                'aktif' => $jenjangActiveCounts[$name] ?? 0,
+                'tier' => $resolveTier($name),
+                'order' => $jenjangOrder[strtoupper($name)] ?? 99,
+            ];
         }
-        
+        usort($jenjangDistribution, fn ($a, $b) => $a['order'] <=> $b['order']);
+
         $memberStats = [];
         foreach ($generus as $g) {
             $gAtts = $attByGenerus[$g->id] ?? [];
             $tot = count($gAtts);
             $h = 0;
+            $izinCount = 0;
+            $alpaCount = 0;
+            $lateCount = 0;
+            $byTypeRaw = [];
+
             foreach ($gAtts as $att) {
-                if ($att->status === 'hadir') {
+                $st = strtolower((string) $att->status);
+                $typeId = $eventTypeByEventId[$att->event_id] ?? null;
+
+                if ($typeId !== null && !isset($byTypeRaw[$typeId])) {
+                    $byTypeRaw[$typeId] = [
+                        'total_hadir' => 0,
+                        'total_izin' => 0,
+                        'total_alpa' => 0,
+                        'total_terlambat' => 0,
+                        'total_tercatat' => 0,
+                    ];
+                }
+
+                if ($typeId !== null) {
+                    $byTypeRaw[$typeId]['total_tercatat']++;
+                }
+
+                if ($st === 'hadir') {
                     $h++;
+                    if ($typeId !== null) {
+                        $byTypeRaw[$typeId]['total_hadir']++;
+                    }
+                    if ($att->is_late) {
+                        $lateCount++;
+                        if ($typeId !== null) {
+                            $byTypeRaw[$typeId]['total_terlambat']++;
+                        }
+                    }
+                } elseif ($st === 'alpa') {
+                    $alpaCount++;
+                    if ($typeId !== null) {
+                        $byTypeRaw[$typeId]['total_alpa']++;
+                    }
+                } elseif (in_array($st, ['izin', 'sakit'], true)) {
+                    $izinCount++;
+                    if ($typeId !== null) {
+                        $byTypeRaw[$typeId]['total_izin']++;
+                    }
                 }
             }
+
+            $byType = [];
+            foreach ($byTypeRaw as $tId => $tStats) {
+                $tTot = $tStats['total_tercatat'];
+                $tHadir = $tStats['total_hadir'];
+                $byType[$tId] = [
+                    'total_hadir' => $tHadir,
+                    'total_izin' => $tStats['total_izin'],
+                    'total_alpa' => $tStats['total_alpa'],
+                    'total_terlambat' => $tStats['total_terlambat'],
+                    'total_absen' => $tTot - $tHadir,
+                    'total_tercatat' => $tTot,
+                    'percentage' => $tTot > 0 ? (int) round(($tHadir / $tTot) * 100) : 0,
+                ];
+            }
+
             $memberStats[] = [
+                'id' => $g->id,
                 'nama_lengkap' => $g->nama_lengkap,
+                'jenis_kelamin' => $g->jenis_kelamin,
                 'jenjang' => $g->jenjang,
-                'is_pengurus' => $g->is_pengurus,
-                'is_pengurus_muda_mudi' => $g->is_pengurus_muda_mudi,
-                'is_ketua_wakil_kelompok' => $g->is_ketua_wakil_kelompok,
+                'status' => strtolower((string) $g->status),
+                'is_pengurus' => (bool) $g->is_pengurus,
+                'is_pengurus_muda_mudi' => (bool) $g->is_pengurus_muda_mudi,
+                'is_ketua_wakil_kelompok' => (bool) $g->is_ketua_wakil_kelompok,
                 'total_hadir' => $h,
+                'total_izin' => $izinCount,
+                'total_alpa' => $alpaCount,
+                'total_terlambat' => $lateCount,
                 'total_absen' => $tot - $h,
-                'percentage' => $tot > 0 ? round(($h / $tot) * 100) : 0
+                'total_tercatat' => $tot,
+                'percentage' => $tot > 0 ? (int) round(($h / $tot) * 100) : 0,
+                'by_type' => (object) $byType,
             ];
         }
-        
+
         $perTypeStats = [];
         $eventIdsByType = [];
         foreach ($eventsThisYear as $ev) {
             $eventIdsByType[$ev->event_type_id][] = $ev->id;
         }
-        $eventTypes = \App\Models\EventType::select(['id', 'name'])->get();
+        $eventTypes = \App\Models\EventType::select(['id', 'name', 'is_group_attendance'])->get();
         foreach ($eventTypes as $type) {
             $typeEvents = $eventIdsByType[$type->id] ?? [];
-            if (empty($typeEvents)) continue;
+            if (empty($typeEvents)) {
+                continue;
+            }
 
             $h = 0;
             $a = 0;
             $i = 0;
+            $late = 0;
             $totalEventAtts = 0;
+            $recordedEventsCount = 0;
             foreach ($typeEvents as $evId) {
-                foreach ($attByEvent[$evId] ?? [] as $att) {
+                $evAtts = $attByEvent[$evId] ?? [];
+                if (!empty($evAtts)) {
+                    $recordedEventsCount++;
+                }
+                foreach ($evAtts as $att) {
                     $totalEventAtts++;
-                    if ($att->status === 'hadir') {
+                    $st = strtolower((string) $att->status);
+                    if ($st === 'hadir') {
                         $h++;
-                    } elseif ($att->status === 'alpa') {
+                        if ($att->is_late) {
+                            $late++;
+                        }
+                    } elseif ($st === 'alpa') {
                         $a++;
-                    } elseif ($att->status === 'izin' || $att->status === 'sakit') {
+                    } elseif ($st === 'izin' || $st === 'sakit') {
                         $i++;
                     }
                 }
             }
             if ($totalEventAtts > 0) {
                 $perTypeStats[] = [
+                    'event_type_id' => $type->id,
                     'name' => $type->name,
+                    'is_group_attendance' => (bool) $type->is_group_attendance,
+                    'scope' => $type->is_group_attendance ? 'kelompok' : 'desa',
+                    'total_events' => count($typeEvents),
+                    'recorded_events' => $recordedEventsCount,
+                    'total_records' => $totalEventAtts,
                     'total_hadir' => $h,
+                    'total_terlambat' => $late,
                     'total_alfa' => $a,
                     'total_izin' => $i,
-                    'percentage' => round(($h / $totalEventAtts) * 100)
+                    'percentage' => (int) round(($h / $totalEventAtts) * 100),
                 ];
             }
         }
-        
-        usort($memberStats, function($a, $b) {
+
+        usort($perTypeStats, fn ($a, $b) => $b['percentage'] <=> $a['percentage']);
+
+        usort($memberStats, function ($a, $b) {
+            $cmpHadir = $b['total_hadir'] <=> $a['total_hadir'];
+            if ($cmpHadir !== 0) {
+                return $cmpHadir;
+            }
             return $b['percentage'] <=> $a['percentage'];
         });
 
         return response()->json([
             'success' => true,
             'kelompok' => $kelompok,
+            'year' => $year,
+            'availableYears' => $availableYears,
             'stats' => [
                 'totalAnggota' => $totalAnggota,
                 'anggotaAktif' => $anggotaAktif,
+                'anggotaPasif' => $anggotaPasif,
+                'anggotaNonaktif' => $anggotaNonaktif,
+                'putraTotal' => $putraTotal,
+                'putriTotal' => $putriTotal,
+                'putraAktif' => $putraAktif,
+                'putriAktif' => $putriAktif,
                 'rataKehadiran' => $rataKehadiran,
-                'totalAcara' => $totalAcara
+                'totalKehadiran' => $totalKehadiran,
+                'totalIzin' => $totalIzin,
+                'totalAlpa' => $totalAlpa,
+                'totalTerlambat' => $totalTerlambat,
+                'totalTercatat' => $totalAtt,
+                'totalAcara' => $totalAcara,
+                'acaraKelompok' => $acaraKelompok,
+                'acaraDesa' => $acaraDesa,
             ],
             'memberStats' => $memberStats,
             'jenjangDistribution' => $jenjangDistribution,
-            'perTypeStats' => $perTypeStats
+            'perTypeStats' => $perTypeStats,
         ]);
     }
 
